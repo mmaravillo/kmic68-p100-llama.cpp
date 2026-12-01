@@ -13046,6 +13046,37 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {6, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0));
         }
     }
+
+    // q5_1-q5_1 has no case here today: the GQA6 families around these are q4_0 or mixed K/V,
+    // which the same-type gate declines, so without these the direct q5_1 tile loader has no eval
+    // coverage. nb >= 3 reaches the tile kernel (vec takes nb <= 2), kv % 256 == 0 satisfies the
+    // gate (FATTN_KQ_STRIDE).
+    for (int64_t nb : {3, 4, 5, 6, 32}) {
+        for (int64_t kv : {256, 512, 768, 1024}) {
+            if (kv < nb) {
+                continue;
+            }
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {6, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q5_1, GGML_TYPE_Q5_1));
+        }
+    }
+    // port note: the upstream patch also added per-head-mask cases here (mask_heads as a 19th
+    // constructor argument). This tree has no mask_heads parameter in test_flash_attn_ext and
+    // fattn.cu requires mask->ne[2] == 1, so those cases cannot be expressed at 792d76e75 and are
+    // not carried over; the same-type GQA6 family above is what exercises the direct loader.
+
+    // q8_0 cache at the same shape: the GQA6 family above pairs q8_0 K with q4_0 V, which the
+    // same-type gate refuses, and the q8_0-q8_0 cases elsewhere use GQA ratios that never reach
+    // the ncols2 == 6 arm, so without these the direct q8_0 tile loader has no eval coverage.
+    for (int64_t nb : {3, 4, 5, 6, 32}) {
+        for (int64_t kv : {256, 512, 768, 1024}) {
+            if (kv < nb) {
+                continue;
+            }
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {6, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+        }
+    }
+    // port note: same as the q5_1 block above - the upstream per-head-mask cases for q8_0 need a
+    // mask_heads argument this tree does not have, so they are not carried over.
     test_cases.emplace_back(new test_flash_attn_ext(64, 72, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(65, 67, 4, {1, 1}, 113, 75, true, true, 8.0f, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(65, 67, 4, {1, 1}, 17, 75, false, false, 0, 1.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
