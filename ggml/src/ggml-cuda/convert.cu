@@ -511,6 +511,108 @@ static void dequantize_row_nvfp4_cuda(
     const int nb = k / QK_NVFP4;
     dequantize_block_nvfp4<<<(nb + 7)/8, dim3(32, 8), 0, stream>>>(vx, y, k);
 }
+
+// NC variants: src0 is a view (rows strided by s01/s02/s03 in block units), dst is contiguous.
+// Needed when cuBLAS handles an nvfp4/mxfp4 MUL_MAT with sliced weights - upstream only registers
+// the contiguous row kernels, so any strided weight view aborts (e.g. sm_60 has no DP4A, hence no
+// MMQ for plain matmul and every nvfp4 GEMM falls back to cuBLAS).
+
+// one thread per byte: byte j of a 32-value mxfp4 block holds the low nibble of value j and the high
+// nibble of value j+16 (matches dequantize_row_mxfp4 on CPU); 16 threads cover a block, 32 cover two
+template <typename dst_t>
+static __global__ void dequantize_block_mxfp4_nc(
+        const void * __restrict__ vx, dst_t * __restrict__ y,
+        const int64_t ne00, const int64_t ne01,
+        const int64_t ne0203, const uint3 ne02,
+        const int64_t s01, const int64_t s02, const int64_t s03) {
+    const int64_t i = (int64_t) blockIdx.x*2 + threadIdx.x/16; // block within a row
+    const int     j = threadIdx.x % 16;
+
+    if (i * QK_MXFP4 >= ne00) {
+        return;
+    }
+
+    for (int64_t i01 = blockIdx.y; i01 < ne01; i01 += gridDim.y) {
+        for (int64_t i0203 = blockIdx.z; i0203 < ne0203; i0203 += gridDim.z) {
+            const uint2 dm = fast_div_modulo((uint32_t)i0203, ne02);
+            const int64_t i02 = dm.y;
+            const int64_t i03 = dm.x;
+
+            const block_mxfp4 * x = (const block_mxfp4 *) vx + i03*s03 + i02*s02 + i01*s01;
+            const block_mxfp4 & xb = x[i];
+
+            // the device dequantize_mxfp4 folds HALF into the kvalues*0.5 factor, keep it identical
+            const float d = ggml_cuda_e8m0_to_fp32(xb.e);
+            dst_t * yy = y + (i0203*ne01 + i01)*ne00 + i*QK_MXFP4 + j;
+
+            const uint8_t q = xb.qs[j];
+            yy[0]               = ggml_cuda_cast<dst_t>(d * kvalues_mxfp4[q & 0x0F] * 0.5f);
+            yy[QK_MXFP4 / 2]    = ggml_cuda_cast<dst_t>(d * kvalues_mxfp4[q >> 4]   * 0.5f);
+        }
+    }
+}
+
+template <typename dst_t>
+static void dequantize_mxfp4_nc_cuda(
+        const void * vx, dst_t * y,
+        const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t ne03,
+        const int64_t s01, const int64_t s02, const int64_t s03, cudaStream_t stream) {
+    const int64_t ne0203 = ne02*ne03;
+    const uint3 ne02_fdv = init_fastdiv_values(ne02);
+    const int64_t nb = (ne00 + QK_MXFP4 - 1) / QK_MXFP4;
+    const dim3 num_blocks((int)((nb + 1) / 2), (int)std::min(ne01, (int64_t)65535), (int)std::min(ne0203, (int64_t)65535));
+    dequantize_block_mxfp4_nc<dst_t><<<num_blocks, 32, 0, stream>>>(vx, y, ne00, ne01, ne0203, ne02_fdv, s01, s02, s03);
+}
+
+template <typename dst_t>
+static __global__ void dequantize_block_nvfp4_nc(
+        const void * __restrict__ vx, dst_t * __restrict__ y,
+        const int64_t ne00, const int64_t ne01,
+        const int64_t ne0203, const uint3 ne02,
+        const int64_t s01, const int64_t s02, const int64_t s03) {
+    const int64_t i = (int64_t) blockIdx.x*blockDim.y + threadIdx.y; // block within a row
+    const int     tid = threadIdx.x;
+
+    if (i*QK_NVFP4 >= ne00) {
+        return;
+    }
+
+    for (int64_t i01 = blockIdx.y; i01 < ne01; i01 += gridDim.y) {
+        for (int64_t i0203 = blockIdx.z; i0203 < ne0203; i0203 += gridDim.z) {
+            const uint2 dm = fast_div_modulo((uint32_t)i0203, ne02);
+            const int64_t i02 = dm.y;
+            const int64_t i03 = dm.x;
+
+            const block_nvfp4 * x = (const block_nvfp4 *) vx + i03*s03 + i02*s02 + i01*s01;
+            const block_nvfp4 & xb = x[i];
+
+            const int sub = tid / (QK_NVFP4_SUB / 2);
+            const int j = tid % (QK_NVFP4_SUB / 2);
+
+            const float d = ggml_cuda_ue4m3_to_fp32(xb.d[sub]);
+            const uint8_t q = xb.qs[sub * (QK_NVFP4_SUB / 2) + j];
+
+            dst_t * yy = y + (i0203*ne01 + i01)*ne00 + i*QK_NVFP4 + sub * QK_NVFP4_SUB + j;
+
+            yy[0]                = ggml_cuda_cast<dst_t>(d * kvalues_mxfp4[q & 0x0F]);
+            yy[QK_NVFP4_SUB / 2] = ggml_cuda_cast<dst_t>(d * kvalues_mxfp4[q >> 4]);
+        }
+    }
+}
+
+template <typename dst_t>
+static void dequantize_nvfp4_nc_cuda(
+        const void * vx, dst_t * y,
+        const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t ne03,
+        const int64_t s01, const int64_t s02, const int64_t s03, cudaStream_t stream) {
+    GGML_ASSERT(ne00 % QK_NVFP4 == 0);
+    const int64_t ne0203 = ne02*ne03;
+    const uint3 ne02_fdv = init_fastdiv_values(ne02);
+    const int64_t nb = ne00 / QK_NVFP4;
+    const dim3 num_blocks((int)((nb + 7)/8), (int)std::min(ne01, (int64_t)65535), (int)std::min(ne0203, (int64_t)65535));
+    dequantize_block_nvfp4_nc<dst_t><<<num_blocks, dim3(32, 8), 0, stream>>>(vx, y, ne00, ne01, ne0203, ne02_fdv, s01, s02, s03);
+}
+
 template <typename src_t, typename dst_t>
 static __global__ void convert_unary(
         const void * __restrict__ vx, dst_t * __restrict__ y, const int64_t ne00, const int64_t ne01,
@@ -792,6 +894,10 @@ to_fp16_nc_cuda_t ggml_get_to_fp16_nc_cuda(ggml_type type) {
             return dequantize_block_cuda<QK8_0, QR8_0, dequantize_q8_0>;
         case GGML_TYPE_F8_E4M3:
             return convert_unary_cuda<ggml_fp8_e4m3_t>;
+        case GGML_TYPE_MXFP4:
+            return dequantize_mxfp4_nc_cuda<half>;
+        case GGML_TYPE_NVFP4:
+            return dequantize_nvfp4_nc_cuda<half>;
         case GGML_TYPE_BF16:
             return convert_unary_cuda<nv_bfloat16>;
         default:
@@ -819,6 +925,10 @@ to_bf16_nc_cuda_t ggml_get_to_bf16_nc_cuda(ggml_type type) {
             return dequantize_block_cuda<QK8_0, QR8_0, dequantize_q8_0>;
         case GGML_TYPE_F8_E4M3:
             return convert_unary_cuda<ggml_fp8_e4m3_t>;
+        case GGML_TYPE_MXFP4:
+            return dequantize_mxfp4_nc_cuda<nv_bfloat16>;
+        case GGML_TYPE_NVFP4:
+            return dequantize_nvfp4_nc_cuda<nv_bfloat16>;
         case GGML_TYPE_F16:
             return convert_unary_cuda<half, nv_bfloat16>;
         default:
@@ -848,6 +958,11 @@ to_fp32_nc_cuda_t ggml_get_to_fp32_nc_cuda(ggml_type type) {
             return convert_unary_cuda<ggml_fp8_e4m3_t>;
         case GGML_TYPE_BF16:
             return convert_unary_cuda<nv_bfloat16, float>;
+
+        case GGML_TYPE_MXFP4:
+            return dequantize_mxfp4_nc_cuda<float>;
+        case GGML_TYPE_NVFP4:
+            return dequantize_nvfp4_nc_cuda<float>;
         default:
             return nullptr;
     }
