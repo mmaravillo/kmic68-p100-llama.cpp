@@ -709,7 +709,12 @@ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_ten
         float max_bias = 0.0f;
         memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
 
-        const int ncols2 = ggml_cuda_fattn_vec_gqa_fold(gqa_ratio, int(Q->ne[2]), dst->src[3], max_bias, D);
+        const int ncols2_plain = ggml_cuda_fattn_vec_gqa_fold(gqa_ratio, int(Q->ne[2]), dst->src[3], max_bias, D);
+        // Upstream's bias_indexed / use_kv_rows kernel variants exist only for cols_per_block == 1
+        // and ncols2 == 1; folding past that would silently drop the indexed bias or the row table
+        // (the base instantiation hard-codes false for both). Fold and the new variants are mutually
+        // exclusive until the fold kernel grows them - correctness over speed on this combo.
+        const int ncols2 = (ggml_flash_attn_ext_bias_is_indexed(dst) || dst->src[5]) ? 1 : ncols2_plain;
 
         if (logit_softcap == 0.0f) {
             constexpr bool use_logit_softcap = false;
@@ -739,7 +744,8 @@ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_ten
         float max_bias = 0.0f;
         memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
 
-        const int ncols2 = ggml_cuda_fattn_vec_gqa_fold(gqa_ratio, int(Q->ne[2]), dst->src[3], max_bias, D);
+        const int ncols2_plain = ggml_cuda_fattn_vec_gqa_fold(gqa_ratio, int(Q->ne[2]), dst->src[3], max_bias, D);
+        const int ncols2 = (ggml_flash_attn_ext_bias_is_indexed(dst) || dst->src[5]) ? 1 : ncols2_plain;
 
         // Scoped to D == 256. With GGML_CUDA_FA_ALL_QUANTS the vec kernel is instantiated for
         // every head size against every K/V type pair, so folding at every D adds 160 MB to
