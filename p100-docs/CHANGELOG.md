@@ -8,6 +8,38 @@ Measurements are on 2x Tesla P100-PCIE-16GB (`sm_60`, 180 W cap, driver 575.57.0
 what it measured, in time order. Work before 2026-11-19 lives there and in
 [`../OPTLOG.md`](../OPTLOG.md).
 
+## 2026-12-04 - the q4p gate refusing strides that do not fit its int32 addressing
+
+- adds a stride-fit refusal to `ggml_cuda_fattn_q4p_supported()` (+12 lines, `700ca7601`, PR #9
+  merged `e7305bf0d`). The launch signature takes the batch and mask strides as `int64_t`, and the
+  kernel bodies repack them as `int32_t` byte offsets for the hot addressing math (`nb13`, `nb23`,
+  `nb32`/`nb33` times `sizeof(half)`). Nothing checked that repack: a shape whose K/V `nb[2]/nb[3]`
+  or mask `nb[2]/nb[3]` exceeds 2^31-1 bytes would compute attention addresses from a truncated
+  offset - silently wrong output, no crash, on a path nothing else cross-checks. Oversized shapes
+  now decline q4p and the generic kernels serve them, exactly the fallback the existing type/shape
+  refusals use. No new knob; `GGML_CUDA_FA_Q4P` behaves as before.
+
+Preventive, not a fix for an observable defect: the bound holds today for three independent
+reasons, each verified against source. `llama_kv_cache::get_k/get_v` build the attention view with
+the batch stride set to the full per-layer pool, and the unified cache runs `n_stream = 1`, so the
+kernel's `sequence` multiplier is 0 at any `-np`; the stride value itself would need a per-layer
+pool above 2 GiB (~2.8M tokens at q5_1's 768 B/token, ~2.0M at q8_0's 1088 B/token), unreachable
+on 64 layers x 16 GB per card; and the mask case is moot at these kernels because the gate already
+limits them to `Q->ne[1] <= 5` (decode and MTP rows), so the dense prefill masks that could reach
+2 GiB never dispatch here.
+
+No-op proof on the campaign protocol: the guarded binary reruns the sealed 3-rung greedy KLD ladder
+(spec off, temp 0, seed 42, rungs 31232 / 64000 / 96768, same server sequence and cache history)
+and reproduces it bit-for-bit - 96/96 sampled tokens, 96/96 top-4 orderings, max |dlogprob|
+0.00000000 (`raw/kv-ctx-matrix-2026-12-03/kld-guardfree2.jsonl`). The predicate is strictly
+tightening, so every shape that dispatched before and fits the bound dispatches identically; no
+`test-backend-ops` case exists that reaches the refusal on sm_60 hardware.
+
+Found by the latent-findings audit of the XL `q5_1` deep-context investigation
+(`records/kv-ctx-matrix-stock-vs-fork-2026-12-03.md`). That investigation closed the reported deep
+`q5_1` divergence as a greedy near-tie cascade artifact, not a kernel defect - this guard is the
+audit's residue carried to closure, and it is not the fix for that divergence.
+
 ## 2026-12-03 - upstream sync to `111f42974`
 
 `594988cbf` merges upstream `ggml-org/llama.cpp` master at `111f42974` (version 1.1.1), 190 commits
