@@ -8,6 +8,63 @@ Measurements are on 2x Tesla P100-PCIE-16GB (`sm_60`, 180 W cap, driver 575.57.0
 what it measured, in time order. Work before 2026-11-19 lives there and in
 [`../OPTLOG.md`](../OPTLOG.md).
 
+## 2026-12-03 - upstream sync to `111f42974`
+
+`594988cbf` merges upstream `ggml-org/llama.cpp` master at `111f42974` (version 1.1.1), 190 commits
+since the previous merge point `beb9d4933`. Against `p100-optimizations` (`1d1dfd0db`, also the merge
+base) the head is 5 commits, 1061 files, +124,927 / -33,225. It lands on `p100-optimizations` via
+this branch's PR (number TBD in body until opened; add here after merge, as the 2026-11-25 entry
+does).
+
+The hard part was not one file this time but a wave of upstream refactors landing on top of the
+fork's CUDA code: #33087 moved the fusion planner out of `ggml-cuda.cu` into `fusion.cu` - the fork's
+`try_fuse` delta and fork-only fusion helpers (conv-decode-pending, GDN fusion, topk MoE) moved with
+it, cross-TU glue exported through `fusion.cuh`. #28898 turned `build_lora_mm` into the 2-arg form
+and `ggml_cuda_mul_mat`/`_id` into bool-returning functions (fork branches `return false`; the
+qwen35 `head_s` fallback went with its removed weight fields). #32901 rewrote the vec kernel
+(typed `Q_ptr`, element-unit strides, `bias_indexed`/`use_kv_rows` variants) and the fork's GQA
+`ncols2` fold was re-applied on top, per-folded-head sinks included. Upstream's templated
+`flash_attn_load_tile` now shares the tile kernel with the fork's direct q4_0/q5_1/q8_0 loaders
+(tile padding on upstream's `stride_tile`, merged iter/iter_KQ template lists, the GQA6 ladder onto
+the 8-parameter template, the `kv_dtype` probe extended to accept raw-block strides for the
+quantized caches). The q4p kernel rebuilt its byte strides and char pointers at kernel entry from
+upstream's element-unit `s*` arguments. mmvq kept the fork's sm_60 nwarps tables (upstream's DP4A
+table is cc 6.1+, never selected here) and threaded the persistent q8_1 cache through the new
+`quantize_row_q8_1_cuda` signature. server-context kept `use_dist`, the padded-verify branches and
+the `tl_mark` marker, and took upstream's relaxed `spec_is_replay` (#33373).
+
+Three fork fixes ride with the merge, each caught by a battery leg:
+
+- `545993c1f` upstream registers nvfp4/mxfp4 dequantization only for contiguous tensors, and on an
+  sm_60-only build mmq is MoE-only (compiled arch below DP4A), so a sliced nvfp4 weight the vec
+  paths decline reaches cuBLAS's `convert_nc` with no table entry:
+  `GGML_ASSERT(convert_func != nullptr)` aborts (repro `nvfp4,n=16,bs=[2,1],scale_gran=1,offset_a=108`).
+  Adds `dequantize_mxfp4_nc`/`dequantize_nvfp4_nc` and registers them in the f32/f16/bf16 tables.
+  sm_61 still reaches mmq and sm_75+ via turing mma, so upstream CI never exposes the gap.
+- `9b0dfc0cf` the fork's GQA vec fold and upstream's new `bias_indexed`/`use_kv_rows` variants are
+  mutually exclusive (fold instantiations hard-code both false): a folded decode ran the base
+  kernel, the row table never read and the bin table read as a plain mask - 11 `FLASH_ATTN_EXT`
+  cases at ERR 2.19-25.94. Dispatch now forces `ncols2 = 1` whenever either variant is present;
+  teaching the fold kernel to carry them is follow-up work.
+- `81bc73443` the fold GEMM never applies the `src[2]` scale (the graph loop does, per node) and
+  pair folding consumes the partner node with `i++`, skipping that epilogue: lane-scale W4A8 fusion
+  produced an unscaled up lane (1 `MUL_MAT_FUSION_W4A8` case, ADD ERR 0.45/1.29 on the two GPUs).
+  Pairing now refuses a partner that carries a scale tensor.
+
+Battery on the merge tree, 2x P100: `test-backend-ops --full` 23,181 OK / 0 FAIL on CUDA0 and on
+CUDA1, CPU clean (the 12 FAIL cases of the first full run - 11 `FLASH_ATTN_EXT`, 1
+`MUL_MAT_FUSION_W4A8` - are the latter two fixes; the nvfp4 sliced-weight assert that `545993c1f`
+removes was caught during merge testing earlier, and its `offset_a=108,scale_gran=1` shapes are now
+green on both GPUs), `MUL_MAT_FUSION` 1705 OK / 0 FAIL, VQ80 dispatch proof
+464/464 eval at both `GGML_CUDA_FA_Q4P_Q8V` positions with timing differential nb 1-5 of
+2.03x/2.02x/1.43x/1.31x/1.55x - the same profile as the 2026-11-25 entry. Bench advisory tg256 cold
+30.16 +/- 0.16 t/s (upstream at the fork point: 17.51), perplexity UD-Q6_K_XL 2.6076 +/- 0.0198
+inside the band 2.6209 +/- 0.0199, and a plain `llama-bench` pp advisory (q8_0 KV, two cards,
+`GGML_CUDA_P2P=1`) pp512 384.66 +/- 5.44, pp2048 431.80 +/- 1.08 - the 2026-11-25 pp pair came from
+a differently flagged (MTP) setup, so it is direction only: no prefill regression.
+`libggml-cuda.so` 84,785,488 B (+3.15 MB: the fusion planner TU, the retyped FA instances, the two
+fold fixes).
+
 ## 2026-11-25 - upstream sync to `beb9d4933`
 
 `229df098e` merges upstream `ggml-org/llama.cpp` master at `beb9d4933` (version 1.1.0), 209 commits

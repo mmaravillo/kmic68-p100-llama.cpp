@@ -929,7 +929,11 @@ bool ggml_cuda_gemm_fold_try(ggml_backend_cuda_context & ctx, const ggml_tensor 
     if (pt != nullptr && (pair_room[ctx.device] < 0 || gemm_fold_pf[ctx.device].broken)) {
         pt = nullptr;
     }
+    // The fold kernel computes raw dequant(W)*X and never applies the src[2] scale; the graph loop
+    // applies it afterwards with ggml_cuda_op_mul_mat_scale - but skipping the partner node (i++) skips
+    // its scale epilogue too. Pair only when the partner has no scale tensor (lane-scale W4A8 fusion).
     if (pt != nullptr && u2 && !ctx.xchg_want && M % BM == 0 && pt->op == GGML_OP_MUL_MAT && pt->src[1] == src1 &&
+            ggml_get_src_scale(pt, 0) == nullptr &&
             pt->type == GGML_TYPE_F32 && pt->src[0]->type == src0->type && pt->src[0]->ne[0] == K &&
             pt->src[0]->ne[1] >= ggml_cuda_gemm_fold_min_rows() && pt->src[0]->ne[1] % 4 == 0 &&
             pt->src[0]->ne[1] + M <= INT_MAX && pt->ne[1] == N && pt->op_params[0] == dst->op_params[0] &&
