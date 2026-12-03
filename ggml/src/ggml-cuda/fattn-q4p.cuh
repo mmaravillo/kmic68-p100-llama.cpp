@@ -1499,6 +1499,18 @@ static bool ggml_cuda_fattn_q4p_supported(const ggml_tensor * dst) {
     if (K->nb[1] % 4 != 0 || V->nb[1] % 4 != 0 || (uintptr_t) K->data % 4 != 0 || (uintptr_t) V->data % 4 != 0) {
         return false;
     }
+    // The kernel bodies repack the K/V head+batch and mask dim-2/3 strides as int32 byte
+    // offsets (nb12/nb13/nb23, nb32/nb33); K/V strides are already bytes (T_*_stride = char).
+    // Refuse rather than read a truncated offset - reachable only at huge pools or with a
+    // mask >= 2 GiB, shapes the generic kernels handle fine.
+    constexpr int64_t stride_max = (int64_t) 0x7fffffff;
+    if (K->nb[2] > (size_t) stride_max || K->nb[3] > (size_t) stride_max ||
+        V->nb[2] > (size_t) stride_max || V->nb[3] > (size_t) stride_max) {
+        return false;
+    }
+    if (mask && (mask->nb[2] > (size_t) stride_max || mask->nb[3] > (size_t) stride_max)) {
+        return false;
+    }
     return true;
 }
 
